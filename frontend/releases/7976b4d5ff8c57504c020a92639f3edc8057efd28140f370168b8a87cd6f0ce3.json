@@ -1,0 +1,56 @@
+{
+  "version": "7976b4d5ff8c57504c020a92639f3edc8057efd28140f370168b8a87cd6f0ce3",
+  "entry_document": "/",
+  "entry_document_bytes": 1433,
+  "first_script": "/desk/main.js",
+  "first_script_sha256": "134e34dfcc51a9ae9986178e684c8e3bf1afa394cf7bd2bbf2aaf252099486fb",
+  "accepting_endpoint": "/api/triage/predict",
+  "receipt_sites": "prediction_receipt.site / review_receipt.site",
+  "legacy_entry_document": "/desk/index.html",
+  "workbench_entry": "/workbench.html",
+  "workbench_script": "/assets/workbench-BMMng5N2.js",
+  "module_paths": [
+    "source",
+    "crawl",
+    "inbox",
+    "model",
+    "predict",
+    "rule",
+    "alert",
+    "topic",
+    "review",
+    "task",
+    "label",
+    "keyword",
+    "report",
+    "trend",
+    "feedback",
+    "retrain",
+    "sensitive",
+    "compete",
+    "verify",
+    "dashboard"
+  ],
+  "assets": [
+    {
+      "path": "/desk/index.html",
+      "sha256": "97255c3efd1928b44b5baf2861eccefc801b74152db615f495d77b4e31e00abe",
+      "bytes": 1433
+    },
+    {
+      "path": "/desk/client.js",
+      "sha256": "00330285ddb5159a7793863080b42e8280f308f81b5f49e480db9c8ed33e8dad",
+      "bytes": 1851
+    },
+    {
+      "path": "/desk/main.js",
+      "sha256": "134e34dfcc51a9ae9986178e684c8e3bf1afa394cf7bd2bbf2aaf252099486fb",
+      "bytes": 2988
+    }
+  ],
+  "workbench_asset": {
+    "path": "/assets/workbench-BMMng5N2.js",
+    "sha256": "f8f567c4f9d25238bf4a98ee0c3277a97a46c42e57463782cf8554656c9ffeee",
+    "bytes": 113199
+  }
+}

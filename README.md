@@ -78,6 +78,28 @@ npm run dev
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
 
+## 入口与首屏
+
+- `/` 是轻量研判入口（`public/desk` 的原生页面）：输入原文、预测主题、查近期反馈，
+  冷启动同源 JavaScript 正文合计约 4.8 KB，不加载 Vue 工作台。
+- `/workbench.html` 与旧书签 `/source`、`/crawl` 等模块路径都打开完整工作台；
+  模块地址原样留在地址栏，刷新后仍停在原模块。
+- 进入业务模块后才按需加载工作台资源；根地址与旧书签提交的反馈按同一编号在
+  「近期反馈」里打开复核，预测回执（`prediction_receipt`）和复核回执
+  （`review_receipt`）都记录实际受理站。
+
 ## 工作台使用
 
 分类器在本机用带标签的反馈样本构建 TF-IDF 向量，按余弦相似度寻找邻近样本。样本不足或类别分数接近时转人工复核，复核记录会进入后续预测。无需模型密钥。
+
+## 发布记录与回滚
+
+每次 `npm run build` 会把上线入口文档、首次请求脚本、实际受理端写进一份发布记录：
+
+- `frontend/releases/<version>.json`：发布台账，`index.json` 记录全部版本和当前版本；
+- `dist/release.json`：本次构建交付的同一份记录；
+- `/release.json`、`/releases/index.json` 在 dev / preview 下可直接读取。
+
+记录里带入口文档、`/desk/main.js` 与 `client.js` 的 sha256 和字节数；回滚到前版时，
+拿浏览器实际取到的资源正文算 sha256，与对应版本记录核对，就能确认取到的是哪份资源；
+业务受理站写在每条预测/复核回执里，可据此核对是哪一站签回了原业务。

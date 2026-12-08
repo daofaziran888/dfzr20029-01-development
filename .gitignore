@@ -18,7 +18,7 @@ eggs/
 pip-wheel-metadata/
 
 # ===== 构建产物 =====
-dist/
+frontend/dist/
 build/
 out/
 target/

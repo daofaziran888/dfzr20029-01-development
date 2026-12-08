@@ -2,6 +2,8 @@
 
 from collections import Counter
 from contextlib import closing
+from datetime import datetime, timezone
+import json
 from math import log, sqrt
 import os
 from pathlib import Path
@@ -56,11 +58,24 @@ SAMPLES = {
 
 class SentimentInput(BaseModel):
     text: str = Field(min_length=2, max_length=1500, pattern=r"\S")
+    # 同一 client 令牌只受理一次：断网重试、跨文档重放都回到同一条反馈。
+    client: str | None = Field(default=None, max_length=200)
+    site: str | None = Field(default=None, max_length=80)
 
 
 class SentimentReview(BaseModel):
     label: str
     confidence_correction: float | None = None
+    site: str | None = Field(default=None, max_length=80)
+    client: str | None = Field(default=None, max_length=200)
+    ticket: str | None = Field(default=None, max_length=200)
+
+
+class SiteStamp(BaseModel):
+    """跨文档续办时，站点自报的受理身份；同一凭据在两站只能各签一次。"""
+    site: str = Field(default="browser", min_length=1, max_length=80)
+    client: str | None = Field(default=None, max_length=200)
+    ticket: str | None = Field(default=None, max_length=200)
 
 
 def connect():
@@ -76,9 +91,253 @@ def connect():
         "score REAL, "
         "example TEXT, "
         "reviewed TEXT, "
-        "confidence_correction REAL)"
+        "confidence_correction REAL, "
+        "client TEXT, "
+        "accepted_site TEXT, "
+        "accepted_at TEXT, "
+        "review_site TEXT, "
+        "reviewed_at TEXT)"
+    )
+    # 老库只补列，不迁移也不丢记录。
+    columns = {row[1] for row in db.execute("PRAGMA table_info(feedback)")}
+    for column in ("client", "accepted_site", "accepted_at", "review_site", "reviewed_at"):
+        if column not in columns:
+            db.execute(f"ALTER TABLE feedback ADD COLUMN {column} TEXT")
+    # 同一受理令牌唯一：并发重试也只会落一条反馈。
+    db.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS feedback_client"
+        " ON feedback(client) WHERE client IS NOT NULL"
     )
     return db
+
+
+def receipt(row: sqlite3.Row | dict, decisions: dict[str, dict] | None = None) -> dict:
+    entry = dict(row)
+    decisions = decisions or {}
+    return dict(
+        entry,
+        # 两份受理回执：首次预测受理，以及最近一次人工复核受理。
+        prediction_receipt=dict(
+            site=entry.get("accepted_site"),
+            at=entry.get("accepted_at"),
+            suggested=entry.get("suggested"),
+            score=entry.get("score"),
+        ),
+        review_receipt=dict(
+            site=entry.get("review_site"),
+            at=entry.get("reviewed_at"),
+            label=entry.get("reviewed"),
+        ),
+        corrected=(
+            entry.get("suggested") != entry.get("reviewed")
+            if entry.get("reviewed") else None
+        ),
+        decision=decisions or None,
+    )
+
+
+SLOT_TABLE = (
+    "CREATE TABLE IF NOT EXISTS review_slot ("
+    "ticket TEXT PRIMARY KEY, holder TEXT, holder_at TEXT, "
+    "holder_progress INTEGER NOT NULL DEFAULT 0, "
+    "holder_compatibility INTEGER NOT NULL DEFAULT 0, "
+    "waiters TEXT NOT NULL DEFAULT '[]')"
+)
+
+SLOT_LOG = (
+    "CREATE TABLE IF NOT EXISTS review_slot_log ("
+    "id INTEGER PRIMARY KEY, ticket TEXT, site TEXT, granted INTEGER,"
+    " holder TEXT, at TEXT)"
+)
+
+
+def slot_conn():
+    db = connect()
+    db.execute(SLOT_TABLE)
+    db.execute(SLOT_LOG)
+    return db
+
+
+def slot_rank(progress: int, compatibility: int) -> tuple:
+    """主管预授权：先比兼容程度，再比已办理进度；同分保留已持有名额的一方。"""
+    return (int(compatibility), int(progress))
+
+
+def _slot_row(db, ticket: str):
+    return db.execute("SELECT * FROM review_slot WHERE ticket=?", (ticket,)).fetchone()
+
+
+def _log(db, ticket: str, site: str, granted: bool, holder: str | None) -> None:
+    db.execute(
+        "INSERT INTO review_slot_log(ticket,site,granted,holder,at) VALUES(?,?,?,?,?)",
+        (ticket, site, int(granted), holder, now()),
+    )
+
+
+def review_slot_state(ticket: str) -> dict:
+    with closing(slot_conn()) as db, db:
+        row = _slot_row(db, ticket)
+        if not row:
+            return dict(ticket=ticket, holder=None, waiters=[], granted=False)
+        return dict(
+            ticket=ticket,
+            holder=row["holder"],
+            holder_progress=row["holder_progress"],
+            holder_compatibility=row["holder_compatibility"],
+            holder_at=row["holder_at"],
+            waiters=json.loads(row["waiters"] or "[]"),
+            granted=bool(row["holder"]),
+        )
+
+
+SLOT_LEASE_SECONDS = 45
+
+
+def _holder_active(row, lease: int = SLOT_LEASE_SECONDS) -> bool:
+    """持有站在租期内持续刷名额；超过租期视为离线，可被恢复站接手。"""
+    if not row or not row["holder_at"]:
+        return False
+    try:
+        from datetime import datetime, timezone
+
+        seen = datetime.fromisoformat(row["holder_at"])
+    except ValueError:
+        return False
+    return (datetime.now(timezone.utc) - seen).total_seconds() < lease
+
+
+def review_slot_claim(
+    ticket: str,
+    site: str,
+    progress: int = 0,
+    compatibility: int = 0,
+    release: bool = False,
+    recover: bool = False,
+) -> dict:
+    """申领唯一续办名额。
+
+    - 同一凭据只有一格名额；两站同时获准也只落一个持有站。
+    - release=True 表示持有站断网/下线，名额空出后交接。
+    - recover=True 表示等待站恢复，按兼容程度或办理进度自动接手剩余工作。
+    """
+    with closing(slot_conn()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = _slot_row(db, ticket)
+        waiters = [w for w in json.loads(row["waiters"] or "[]") if isinstance(w, dict)] if row else []
+        waiters = [w for w in waiters if w.get("site") != site]
+        candidate = dict(site=site, progress=int(progress), compatibility=int(compatibility))
+        holder = row["holder"] if row else None
+        holder_state = (
+            dict(site=holder, progress=row["holder_progress"],
+                 compatibility=row["holder_compatibility"]) if row and holder else None
+        )
+
+        def save(new_holder: dict | None, queue: list[dict], granted: bool) -> dict:
+            db.execute(
+                "INSERT INTO review_slot(ticket,holder,holder_at,holder_progress,"
+                "holder_compatibility,waiters) VALUES(?,?,?,?,?,?)"
+                " ON CONFLICT(ticket) DO UPDATE SET holder=excluded.holder,"
+                " holder_at=excluded.holder_at, holder_progress=excluded.holder_progress,"
+                " holder_compatibility=excluded.holder_compatibility,"
+                " waiters=excluded.waiters",
+                (ticket, new_holder["site"] if new_holder else None, now(),
+                 (new_holder or {}).get("progress", 0),
+                 (new_holder or {}).get("compatibility", 0),
+                 json.dumps(queue, ensure_ascii=False)),
+            )
+            _log(db, ticket, site, granted, new_holder["site"] if new_holder else None)
+            return dict(ticket=ticket, granted=granted,
+                        holder=new_holder["site"] if new_holder else None,
+                        holder_materials=holder_state, waiters=queue, site=site)
+
+        if release and holder == site:
+            # 持有站离线：名额留给队列里优先级最高的等待站，没有等待站就空着。
+            nxt = max(waiters, key=lambda w: slot_rank(w.get("progress", 0), w.get("compatibility", 0)),
+                      default=None)
+            queue = [w for w in waiters if not nxt or w.get("site") != nxt.get("site")]
+            return save(nxt, queue, bool(nxt))
+
+        if holder is None:
+            queue = waiters if recover else waiters
+            return save(candidate, queue, True)
+
+        if holder == site:
+            merged = dict(candidate, progress=max(int(progress), row["holder_progress"]))
+            return save(merged, waiters, True)
+
+        if recover and _holder_active(row):
+            # 持有站还在线（刚刷新过名额）：恢复站先只回查，不做抢占。
+            waiters.append(candidate)
+            save(holder_state, waiters, False)
+            return dict(ticket=ticket, granted=False, holder=holder,
+                        holder_materials=holder_state, waiters=waiters, site=site)
+
+        if recover or slot_rank(progress, compatibility) > slot_rank(
+            row["holder_progress"], row["holder_compatibility"]
+        ):
+            # 兼容程度/办理进度更高的一站自动接手；原持有站留在队列回查。
+            queue = [holder_state, *waiters] if holder_state else waiters
+            return save(candidate, queue, True)
+
+        waiters.append(candidate)
+        save(holder_state, waiters, False)
+        return dict(ticket=ticket, granted=False, holder=holder,
+                    holder_materials=holder_state, waiters=waiters, site=site)
+
+
+def review_slot_complete(ticket: str, site: str) -> dict:
+    """名额持有站签回后释放名额，等待站恢复时按预授权顺序接手剩余工作。"""
+    with closing(slot_conn()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = _slot_row(db, ticket)
+        if not row or row["holder"] != site:
+            return review_slot_state(ticket)
+        waiters = [w for w in json.loads(row["waiters"] or "[]") if isinstance(w, dict)]
+        nxt = max(waiters, key=lambda w: slot_rank(
+            w.get("progress", 0), w.get("compatibility", 0)), default=None)
+        db.execute(
+            "UPDATE review_slot SET holder=?, holder_at=?, holder_progress=?,"
+            " holder_compatibility=?, waiters=? WHERE ticket=?",
+            (nxt["site"] if nxt else None, now(),
+             (nxt or {}).get("progress", 0), (nxt or {}).get("compatibility", 0),
+             json.dumps([w for w in waiters if nxt and w.get("site") != nxt["site"]], ensure_ascii=False),
+             ticket),
+        )
+        _log(db, ticket, site, bool(nxt is None), nxt["site"] if nxt else None)
+    # 事务提交后再读回状态，避免看到尚未落库的旧持有站。
+    return review_slot_state(ticket)
+
+
+def review_slot_drop(ticket: str, site: str) -> dict:
+    """断网站只交回名额、保留已签材料；等待站恢复后按预授权顺序补位。"""
+    with closing(slot_conn()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = _slot_row(db, ticket)
+        if not row or row["holder"] != site:
+            return review_slot_state(ticket)
+        waiters = [w for w in json.loads(row["waiters"] or "[]") if isinstance(w, dict)]
+        nxt = max(waiters, key=lambda w: slot_rank(
+            w.get("progress", 0), w.get("compatibility", 0)), default=None)
+        db.execute(
+            "UPDATE review_slot SET holder=?, holder_at=?, holder_progress=?,"
+            " holder_compatibility=?, waiters=? WHERE ticket=?",
+            (nxt["site"] if nxt else None, now(),
+             (nxt or {}).get("progress", 0), (nxt or {}).get("compatibility", 0),
+             json.dumps([w for w in waiters if not nxt or w.get("site") != nxt["site"]], ensure_ascii=False),
+             ticket),
+        )
+        _log(db, ticket, site, False, nxt["site"] if nxt else None)
+    return review_slot_state(ticket)
+
+
+def stamp(site: SiteStamp | None) -> str:
+    return (site.site if site else "browser").strip() or "browser"
+
+
+def now() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def tokens(text):
@@ -165,7 +424,17 @@ def predict(item: SentimentInput):
     text = item.text.strip()
     if len(text) < 2:
         raise HTTPException(422, "请至少输入两个字符")
+    client = (item.client or "").strip() or None
+    site = (item.site or "browser").strip() or "browser"
     with closing(connect()) as db, db:
+        # 幂等受理：同一 client 令牌在同一站重试（含跨文档重放）只落一份记录，
+        # 返回的仍是上一次的编号和回执。
+        if client:
+            existing = db.execute(
+                "SELECT * FROM feedback WHERE client=?", (client,)
+            ).fetchone()
+            if existing:
+                return receipt(existing, {"reused": True, "site": site})
         base = [(k, s) for k, samples in SAMPLES.items() for s in samples]
         corpus = {sample: label for label, sample in base}
         for row in db.execute(
@@ -173,19 +442,18 @@ def predict(item: SentimentInput):
         ):
             corpus[row["text"]] = row["reviewed"]
         sentiment, score, source = classify(text, [(k, s) for s, k in corpus.items()])
-        cursor = db.execute(
-            "INSERT INTO feedback(text,suggested,score,example) VALUES(?,?,?,?)",
-            (text, sentiment, score, source),
-        )
-        return dict(
-            id=cursor.lastrowid,
-            text=text,
-            suggested=sentiment,
-            score=score,
-            example=source,
-            reviewed=None,
-            confidence_correction=None,
-        )
+        try:
+            cursor = db.execute(
+                "INSERT INTO feedback(text,suggested,score,example,client,accepted_site,accepted_at)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (text, sentiment, score, source, client, site, now()),
+            )
+        except sqlite3.IntegrityError:
+            # 并发重放：另一个请求刚受理了同一令牌，回到它那条记录。
+            row = db.execute("SELECT * FROM feedback WHERE client=?", (client,)).fetchone()
+            return receipt(row, {"reused": True, "site": site})
+        row = db.execute("SELECT * FROM feedback WHERE id=?", (cursor.lastrowid,)).fetchone()
+        return receipt(row, {"reused": False, "site": site})
 
 
 @router.post("/predict/batch")
@@ -201,7 +469,7 @@ def predict_batch(texts: list[str]):
 def recent():
     with closing(connect()) as db:
         items = [
-            dict(r)
+            receipt(r)
             for r in db.execute("SELECT * FROM feedback ORDER BY id DESC LIMIT 50")
         ]
         # 统计分布
@@ -224,21 +492,33 @@ def recent():
 def review(item_id: int, item: SentimentReview):
     if item.label not in SAMPLES:
         raise HTTPException(422, "未知情感类别")
+    site = (item.site or "browser").strip() or "browser"
+    if item.ticket:
+        # 凭迁移凭据续办时，只有拿到唯一名额的一站能签回。
+        slot = review_slot_state(item.ticket)
+        if slot.get("holder") and slot["holder"] != site:
+            raise HTTPException(409, f"续办名额在 {slot['holder']}，本页只可回查")
     with closing(connect()) as db, db:
         row = db.execute("SELECT * FROM feedback WHERE id=?", (item_id,)).fetchone()
         if not row:
             raise HTTPException(404, "反馈不存在")
+        # 已签材料只签一次：原站的原样重试回到原回执，不再开第二个名额。
+        if row["reviewed"] and (not item.client or item.client == row["client"]):
+            result = receipt(row, {"reused": True, "site": row["review_site"] or site})
+            result["reviewer"] = row["review_site"]
+            return result
+        # 迁移后的另一站凭同一份已签材料续办：改由对方签回，仍是同一条记录。
         db.execute(
-            "UPDATE feedback SET reviewed=?, confidence_correction=? WHERE id=?",
-            (item.label, item.confidence_correction, item_id),
+            "UPDATE feedback SET reviewed=?, confidence_correction=?, review_site=?, reviewed_at=?"
+            " WHERE id=?",
+            (item.label, item.confidence_correction, site, now(), item_id),
         )
-        return dict(
-            id=item_id,
-            reviewed=item.label,
-            original_suggested=row["suggested"],
-            original_score=row["score"],
-            corrected=(row["suggested"] != item.label),
-        )
+        row = db.execute("SELECT * FROM feedback WHERE id=?", (item_id,)).fetchone()
+        result = receipt(row, {"reused": False, "site": site})
+    if item.ticket:
+        # 本店签回完成，释放名额；等待站恢复后自动接手剩余工作。
+        result["slot"] = review_slot_complete(item.ticket, site)
+    return result
 
 
 @router.get("/stats")
@@ -259,3 +539,13 @@ def triage_stats():
             "review_rate": round(reviewed / total * 100, 1) if total else 0,
             "classification_labels": list(SAMPLES.keys()),
         }
+
+
+@router.get("/{item_id}")
+def feedback_item(item_id: int):
+    """按编号回查一条反馈（含两份受理回执）。"""
+    with closing(connect()) as db:
+        row = db.execute("SELECT * FROM feedback WHERE id=?", (item_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "反馈不存在")
+        return receipt(row)

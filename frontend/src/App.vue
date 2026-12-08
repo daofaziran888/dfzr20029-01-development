@@ -11,6 +11,7 @@
     <main class="app-main">
       <header class="app-head">
         <span class="head-desc">采集多源舆情数据，用本地文本分类模型判断情感倾向与预警等级，低置信度转人工研判。</span>
+        <RouterLink class="nav-item" to="/desk/index.html" data-testid="open-desk">研判入口</RouterLink>
       </header>
       <RouterView :key="$route.path" />
     </main>

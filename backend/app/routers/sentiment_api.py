@@ -1,8 +1,10 @@
 """舆情分析专用API：关键词检测、预警引擎、趋势分析等。"""
 from __future__ import annotations
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 from app.store import store
+from app.triage_feature import review_slot_claim as claim_slot
+from app.triage_feature import review_slot_drop, review_slot_state
 from app.triage_feature import detect_keywords, check_alert_rules, SAMPLES
 
 router = APIRouter(prefix="/api/sentiment", tags=["舆情分析"])
@@ -104,6 +106,49 @@ def alert_timeline():
             for r in alert_rows
         ]
     }
+
+
+@router.get("/review/slots")
+def review_slots(ticket: str = Query(..., min_length=1, max_length=200)):
+    """同一迁移凭据在两站同时申领时，返回唯一续办名额的持有站。"""
+    return review_slot_state(ticket)
+
+
+@router.post("/review/orphans")
+def review_orphans(payload: dict[str, object]):
+    """离线保护站回查：找出本站在断网期间仍可回查的已签材料，不占用名额。"""
+    ticket = str(payload.get("ticket") or "").strip()
+    if not ticket:
+        raise HTTPException(422, "缺少迁移凭据")
+    held = payload.get("held") or []
+    state = review_slot_state(ticket)
+    return dict(
+        ticket=ticket,
+        site=str(payload.get("site") or "browser"),
+        holder=state.get("holder"),
+        recoverable=[item for item in held if isinstance(item, dict)],
+        granted=bool(state.get("holder") == payload.get("site")),
+    )
+
+
+@router.post("/review/slots")
+def claim_review_slot(payload: dict[str, object]):
+    """按兼容程度或已办理进度分配唯一名额；两站同时获准不会各得一份。"""
+    ticket = str(payload.get("ticket") or "").strip()
+    if not ticket:
+        raise HTTPException(422, "缺少迁移凭据")
+    site = str(payload.get("site") or "browser").strip() or "browser"
+    if payload.get("drop"):
+        # 本站只交回名额，手上已签材料原样保留供回查。
+        return review_slot_drop(ticket, site)
+    return claim_slot(
+        ticket,
+        site,
+        progress=int(payload.get("progress") or 0),
+        compatibility=int(payload.get("compatibility") or 0),
+        release=bool(payload.get("release")),
+        recover=bool(payload.get("recover")),
+    )
 
 
 @router.get("/timeline/train-records")
